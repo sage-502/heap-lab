@@ -1007,7 +1007,7 @@ tcache와 fastbin에서는 chunk를 해제할 때 인접 chunk와 즉시 병합�
 
 ---
 
-## 3. 실습 구성
+## 3. 실습
 
 malloc과 free를 3회 반복하여 메모리를 할당 받고 해제되었던 메모리를 재사용하는 것을 관찰한다. 또한 gdb로 `__libc_malloc()`과 `_int_malloc()`의 진입을 확인한다.
 
@@ -1016,8 +1016,9 @@ malloc과 free를 3회 반복하여 메모리를 할당 받고 해제되었던 �
 1. 첫 번째 malloc — top chunk 분할: 재사용할 chunk가 없으므로 _int_malloc()에서 top chunk를 분할하고, main_arena.top이 이동하는 모습 관찰
 2. free 이후 재할당 — 기존 chunk 재사용: 처음 할당한 chunk를 해제하고 같은 크기로 다시 요청. 반환 주소가 동일하고, tcache에서 처리하므로 _int_malloc()에 진입하지 않는지 확인.
 3. 추가 malloc — top chunk 재사용: 재할당한 chunk를 해제하지 않고 다시 malloc()을 호출. 사용할 free chunk가 없으면 _int_malloc()을 거쳐 top chunk를 다시 분할하는지 확인.
+4. `__libc_malloc()`과 `_int_malloc()`의 실제 호출 경로
 
-### 실습 코드
+### 3.1 실습 코드
 
 ```
 #include <stdio.h>
@@ -1050,12 +1051,479 @@ int main(void)
 }
 ```
 
+실습 코드에서 해제된 `a`의 주소를 출력하는 부분은 관찰용으로 작성한 것으로, 일반 프로그램에서는 해제된 포인터를 재사용하지 않아야 한다.
+
+빌드한 프로그램을 실행하면 다음과 같이 출력된다.
+
+```text
+a = 0x5555555592c0
+b = 0x5555555592c0
+c = 0x5555555592f0
+```
+
+`a`와 `b`의 주소가 동일하고, `c`는 다른 주소를 반환한 것을 확인할 수 있다.
+
+### 3.2 어셈블리 및 breakpoint 설정
+
+먼저 GDB에서 `main()`의 어셈블리를 확인한다.
+
+```gdb
+(gdb) start
+(gdb) disas main
+```
+
+실습에 필요한 주요 명령어는 다음과 같다.
+
+```asm
+<main+17>:  call malloc@plt    ; warmup
+<main+31>:  call malloc@plt    ; a
+<main+47>:  call free@plt      ; free(a)
+<main+57>:  call malloc@plt    ; b
+<main+71>:  call malloc@plt    ; c
+```
+
+각 호출의 직전과 직후를 비교하기 위해 breakpoint를 설정한다.
+
+```gdb
+(gdb) b *main+31
+(gdb) b *main+36
+
+(gdb) b *main+47
+(gdb) b *main+52
+
+(gdb) b *main+57
+(gdb) b *main+62
+
+(gdb) b *main+71
+(gdb) b *main+76
+```
+
+각 `call` 명령어의 위치는 함수 호출 직전이며, 다음 명령어의 위치는 함수 호출이 끝난 직후이다.
+
+이제 첫 번째 `malloc(0x20)`의 직전과 직후를 확인한다.
+
 ---
 
-## 4. 실습
+### 3.3 첫 번째 malloc — top chunk 분할
 
-### 4.1 첫 번째 malloc — top chunk 분할
+첫 번째 `malloc(0x20)` 호출 직전에 `main_arena.top`을 확인한다.
 
-### 4.2 free 이후 재할당 — 기존 chunk 재사용
+```gdb
+(gdb) p/x main_arena.top
+$1 = 0x5555555592b0
 
-### 4.3 추가 malloc — top chunk 재사용
+(gdb) x/4gx main_arena.top
+0x5555555592b0:  0x0000000000000000  0x0000000000020d51
+0x5555555592c0:  0x0000000000000000  0x0000000000000000
+```
+
+현재 top chunk의 시작 주소는 `0x5555555592b0`이며, `mchunk_size`는 `0x20d51`이다.
+
+하위 flag를 제거하면 실제 top chunk의 크기는 `0x20d50`이다.
+
+기존 top chunk 주소를 저장하고 `malloc()`을 실행한다.
+
+```gdb
+(gdb) set $old_top = (char *)main_arena.top
+(gdb) c
+```
+
+호출 직후 반환 주소와 새로운 top chunk를 확인한다.
+
+```gdb
+(gdb) p/x $rax
+$2 = 0x5555555592c0
+
+(gdb) p/x main_arena.top
+$3 = 0x5555555592e0
+```
+
+기존 top chunk 위치를 다시 확인하면 다음과 같다.
+
+```gdb
+(gdb) x/4gx $old_top
+0x5555555592b0:  0x0000000000000000  0x0000000000000031
+0x5555555592c0:  0x0000000000000000  0x0000000000000000
+```
+
+기존 top chunk의 header가 `0x31`로 변경되었다.
+
+`0x31`에서 `PREV_INUSE` flag를 제외하면 실제 chunk 크기는 `0x30`이다.
+
+새로운 top chunk의 header는 다음과 같다.
+
+```gdb
+(gdb) x/4gx main_arena.top
+0x5555555592e0:  0x0000000000000000  0x0000000000020d21
+0x5555555592f0:  0x0000000000000000  0x0000000000000000
+```
+
+새로운 top chunk의 크기는 `0x20d20`이며, 기존 크기 `0x20d50`보다 `0x30`만큼 작아졌다.
+
+실제로 top 주소의 차이를 계산하면 다음과 같다.
+
+```gdb
+(gdb) p/x (char *)main_arena.top - $old_top
+$4 = 0x30
+```
+
+이를 메모리 구조로 표현하면 다음과 같다.
+
+```text
+Before
+
+0x5555555592b0
+[         top chunk (0x20d50)         ]
+                    ↓ malloc(0x20)
+
+After
+
+0x5555555592b0       0x5555555592e0
+[chunk A (0x30)][new top (0x20d20)]
+       ↓
+0x5555555592c0 (rax)
+```
+
+즉, `_int_malloc()`이 기존 top chunk에서 `0x30` 크기의 chunk를 분할하여 반환하고, 남은 영역을 새로운 top chunk로 설정한 것을 확인할 수 있다.
+
+---
+
+### 3.4 free 이후 동일한 chunk 재사용
+
+이번에는 `free(a)` 전후의 메모리를 비교한다.
+
+먼저 `free(a)` 직전의 chunk를 확인한다.
+
+```gdb
+(gdb) x/6gx $a-0x10
+0x5555555592b0:  0x0000000000000000  0x0000000000000031
+0x5555555592c0:  0x0000000000000000  0x0000000000000000
+0x5555555592d0:  0x0000000000000000  0x0000000000000000
+```
+
+이후 `free(a)`를 실행한 뒤 동일한 주소를 확인한다.
+
+```gdb
+(gdb) x/6gx $a-0x10
+0x5555555592b0:  0x0000000000000000  0x0000000000000031
+0x5555555592c0:  0x0000000000000000  0x0000555555559010
+0x5555555592d0:  0x0000000000000000  0x0000000000000000
+```
+
+chunk header의 크기 정보는 그대로이지만 사용자 데이터 영역 일부가 변경되었다.
+
+glibc 2.31의 tcache는 해제된 chunk의 사용자 데이터 영역을 `tcache_entry`로 활용한다.
+
+```c
+typedef struct tcache_entry
+{
+  struct tcache_entry *next;
+  struct tcache_perthread_struct *key;
+} tcache_entry;
+```
+
+따라서 이번 출력에서 `0x5555555592c8`에 저장된 `0x555555559010`은 tcache의 `key` 값으로 해석할 수 있다.
+
+또한 `free(a)` 이후에도 `main_arena.top`은 다음과 같이 유지되었다.
+
+```gdb
+(gdb) p/x main_arena.top
+$5 = 0x5555555592e0
+```
+
+즉, 이번 해제에서는 top chunk와 병합되지 않았다.
+
+이제 같은 크기의 메모리를 다시 할당한다.
+
+```c
+void *b = malloc(0x20);
+```
+
+반환된 주소는 다음과 같다.
+
+```gdb
+(gdb) p/x $rax
+$7 = 0x5555555592c0
+```
+
+처음 할당했던 `a`의 주소와 비교하면 다음과 같다.
+
+```text
+a = 0x5555555592c0
+b = 0x5555555592c0
+```
+
+두 주소가 동일하다.
+
+top chunk의 이동 거리 역시 확인한다.
+
+```gdb
+(gdb) p/x (char *)main_arena.top - $top_before_b
+$10 = 0x0
+```
+
+따라서 이번 할당은 top chunk에서 새로운 공간을 분할하지 않았다.
+
+재할당된 chunk의 메모리도 확인한다.
+
+```gdb
+(gdb) x/6gx $b-0x10
+0x5555555592b0:  0x0000000000000000  0x0000000000000031
+0x5555555592c0:  0x0000000000000000  0x0000000000000000
+0x5555555592d0:  0x0000000000000000  0x0000000000000000
+```
+
+`free(a)` 이후 기록되었던 tcache의 `key` 값이 다시 0으로 변경되었다.
+
+이는 glibc 2.31의 `tcache_get()`이 chunk를 꺼내면서 `key`를 `NULL`로 초기화하는 동작과 일치한다.
+
+따라서 이번 실행에서는 해제된 chunk가 tcache를 통해 재사용된 것으로 판단할 수 있다.
+
+```text
+malloc(0x20)
+    ↓
+chunk A 할당
+    ↓
+free(A)
+    ↓
+tcache에 저장
+    ↓
+malloc(0x20)
+    ↓
+chunk A 재사용
+```
+
+---
+
+### 3.5 추가 malloc — top chunk 재분할
+
+이번에는 `b`를 해제하지 않은 상태에서 `malloc(0x20)`을 한 번 더 호출한다.
+
+```c
+void *c = malloc(0x20);
+```
+
+호출 직전의 top chunk 주소는 다음과 같다.
+
+```gdb
+(gdb) p/x main_arena.top
+$11 = 0x5555555592e0
+```
+
+이후 malloc을 실행한 다음 반환값과 top chunk를 확인한다.
+
+```gdb
+(gdb) p/x $rax
+$12 = 0x5555555592f0
+
+(gdb) p/x main_arena.top
+$7 = 0x555555559310
+```
+
+top chunk의 이동 거리는 다음과 같다.
+
+```gdb
+(gdb) p/x (char *)main_arena.top - $top_before_c
+$16 = 0x30
+```
+
+첫 번째 malloc과 마찬가지로 top chunk가 `0x30`만큼 이동하였다.
+
+새롭게 할당된 chunk의 header도 확인한다.
+
+```gdb
+(gdb) x/6gx $c-0x10
+0x5555555592e0:  0x0000000000000000  0x0000000000000031
+0x5555555592f0:  0x0000000000000000  0x0000000000000000
+0x555555559300:  0x0000000000000000  0x0000000000000000
+```
+
+이를 메모리 구조로 표현하면 다음과 같다.
+
+```text
+Before
+
+0x5555555592b0       0x5555555592e0
+[  chunk B  ][         top chunk         ]
+                        ↓ malloc(0x20)
+
+After
+
+0x5555555592b0       0x5555555592e0  0x555555559310
+[  chunk B  ][  chunk C  ][  new top  ]
+                         ↓
+                   0x5555555592f0
+```
+
+이번에는 기존에 재사용했던 chunk B가 여전히 할당 상태이므로, 별도의 chunk C가 할당되었다.
+
+top chunk의 주소가 `0x30`만큼 이동한 것을 통해 새로운 chunk가 top chunk에서 분할되었음을 확인할 수 있다.
+
+---
+
+### 3.6 `__libc_malloc()`과 `_int_malloc()` 호출 확인
+
+앞에서는 할당 전후의 메모리 변화를 통해 chunk의 재사용과 top chunk 분할을 확인했다.
+
+이번에는 실제 함수 호출 경로를 GDB로 확인한다.
+
+준비용 `malloc(0x10)` 이후 첫 번째 `malloc(0x20)` 직전에서 멈춘 뒤, 두 함수에 breakpoint를 설정한다.
+
+```gdb
+(gdb) b __libc_malloc
+(gdb) b _int_malloc
+```
+
+#### 첫 번째 malloc
+
+첫 번째 `malloc(0x20)` 호출에서 `__libc_malloc()`에 진입한다.
+
+```text
+Breakpoint 2, __GI___libc_malloc (bytes=32)
+
+(gdb) bt
+#0  __GI___libc_malloc (bytes=32) at malloc.c:3023
+#1  0x00005555555551ad in main () at sample.c:10
+```
+
+이후 계속 실행하면 `_int_malloc()`에도 진입한다.
+
+```text
+Breakpoint 3, _int_malloc
+(av=0x7ffff7fbbb80 <main_arena>, bytes=32)
+
+(gdb) bt
+#0  _int_malloc (...) at malloc.c:3545
+#1  __GI___libc_malloc (bytes=32) at malloc.c:3058
+#2  main () at sample.c:10
+```
+
+`_int_malloc()`에서 전달받은 arena의 top chunk 주소도 확인했다.
+
+```gdb
+(gdb) p/x av->top
+$3 = 0x5555555592b0
+```
+
+앞서 첫 번째 malloc 직전에 확인했던 top chunk 주소와 동일하다.
+
+따라서 첫 번째 `malloc(0x20)`은 다음 경로로 처리되었음을 확인할 수 있다.
+
+```text
+malloc(0x20)
+    ↓
+__libc_malloc()
+    ↓
+_int_malloc(&main_arena, 0x20)
+    ↓
+top chunk 분할
+    ↓
+사용자 포인터 반환
+```
+
+#### 두 번째 malloc
+
+`free(a)` 이후 실행한 두 번째 `malloc(0x20)`에서는 다음 순서로 breakpoint가 발생했다.
+
+```text
+main+57
+    ↓
+__libc_malloc()
+    ↓
+main+62
+```
+
+이 과정에서 `_int_malloc()`의 breakpoint는 발생하지 않았다.
+
+따라서 두 번째 malloc은 `_int_malloc()`을 호출하지 않고 `__libc_malloc()` 내부에서 처리되었다.
+
+앞서 확인한 동일 주소 반환과 tcache 관리 정보의 변화를 함께 고려하면, tcache에서 해제된 chunk를 꺼내 반환한 것으로 판단할 수 있다.
+
+```text
+malloc(0x20)
+    ↓
+__libc_malloc()
+    ↓
+tcache_get()
+    ↓
+기존 chunk 반환
+```
+
+#### 세 번째 malloc
+
+세 번째 `malloc(0x20)`에서는 다시 `_int_malloc()`에 진입한다.
+
+```text
+Breakpoint 3, _int_malloc
+(av=0x7ffff7fbbb80 <main_arena>, bytes=32)
+
+(gdb) bt
+#0  _int_malloc (...) at malloc.c:3545
+#1  __GI___libc_malloc (bytes=32) at malloc.c:3058
+#2  main () at sample.c:17
+```
+
+`_int_malloc()`에 진입했을 때의 top chunk 주소는 다음과 같다.
+
+```gdb
+(gdb) p/x av->top
+$5 = 0x5555555592e0
+```
+
+malloc 호출이 완료된 이후에는 다음과 같이 변경되었다.
+
+```gdb
+(gdb) p/x $rax
+$6 = 0x5555555592f0
+
+(gdb) p/x main_arena.top
+$7 = 0x555555559310
+```
+
+따라서 세 번째 malloc은 `_int_malloc()`에서 top chunk를 분할하여 처리한 것으로 확인된다.
+
+```text
+malloc(0x20)
+    ↓
+__libc_malloc()
+    ↓
+_int_malloc(&main_arena, 0x20)
+    ↓
+top chunk 분할
+    ↓
+사용자 포인터 반환
+```
+
+---
+
+### 3.7 실습 결과 정리
+
+이번 실습에서 확인한 결과는 다음과 같다.
+
+| 동작 | 내부 함수 호출 | top 변화 | 결과 |
+|---|---|---|---|
+| 첫 번째 `malloc(a)` | `__libc_malloc()` → `_int_malloc()` | `+0x30` | top chunk 분할 |
+| `free(a)` | 메모리 변화 관찰 | 변화 없음 | tcache 삽입으로 판단 |
+| 두 번째 `malloc(b)` | `__libc_malloc()`에서 반환 | 변화 없음 | 기존 chunk 재사용 |
+| 세 번째 `malloc(c)` | `__libc_malloc()` → `_int_malloc()` | `+0x30` | top chunk 재분할 |
+
+첫 번째와 세 번째 malloc에서는 top chunk가 `0x30`만큼 이동하였으며, `_int_malloc()`에 진입하는 것도 확인했다.
+
+반면 두 번째 malloc에서는 앞서 해제한 chunk와 동일한 주소가 반환되었고, top chunk의 주소도 변경되지 않았다. 또한 `_int_malloc()`에 진입하지 않았으므로 tcache를 통한 재사용 경로로 처리된 것으로 판단할 수 있다.
+
+이 실습을 통해 **glibc malloc은 매번 top chunk에서 새로운 공간을 분할하는 것이 아니라, 기존에 해제된 chunk를 재사용할 수 있으며, 재사용 가능한 chunk가 없으면 top chunk를 분할하여 할당할 수 있다**는 것을 확인했다.
+
+---
+
+## 4. 정리
+
+이번 장에서는 glibc 2.31의 `malloc()`과 `free()`가 내부적으로 동작하는 흐름을 살펴보았다.
+
+- `malloc()`은 `__libc_malloc()`에서 tcache를 먼저 확인하고, 필요한 경우 `_int_malloc()`을 호출하여 재사용 가능한 chunk를 탐색하거나 top chunk에서 새 chunk를 분할한다.
+- `free()`는 `__libc_free()`에서 시작하며, 일반 chunk는 `_int_free()`에서 크기와 상태에 따라 tcache, fastbin 등에 저장하거나 인접 chunk와 병합한다.
+- GDB 실습에서는 첫 번째와 세 번째 `malloc(0x20)`에서 top chunk가 `0x30`씩 이동하는 것을 확인하였다.
+- `free(a)` 이후 같은 크기로 재할당했을 때 동일한 주소가 반환되었으며, `_int_malloc()`에 진입하지 않는 tcache 재사용 경로를 확인하였다.
+
+이를 통해 **`malloc()`은 기존 chunk를 재사용하거나 top chunk를 분할할 수 있고, `free()`는 chunk를 반드시 즉시 병합하지는 않는다**는 점을 확인하였다.
+
+다음 장부터는 각 bin의 구조와 chunk 관리 방식을 자세히 살펴본다.
